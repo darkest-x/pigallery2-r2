@@ -24,7 +24,7 @@ const LOG = '[r2driver]';
 const TMP_DIR = process.env.PG_TMP_DIR || '/tmp/r2cache';
 const RANGE_BYTES = 256 * 1024;
 const META_PREFIX = 'pg2meta/';
-const CONCURRENCY = 8;
+const CONCURRENCY = Number(process.env.PG_META_CONCURRENCY || 16);
 
 const PHOTO_EXT = new Set([
   '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', '.gif', '.bmp',
