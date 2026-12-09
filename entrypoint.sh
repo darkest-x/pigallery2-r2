@@ -40,6 +40,14 @@ fi
 
 mkdir -p "$DATA/config" "$DATA/images" "$DATA/db" "$DATA/tmp" "$DATA/config/extensions"
 
+# ---- 远端驱动模式下，本地 images 只是历史残留（老方案 rclone copy 下来的），
+#      清一次腾出卷空间；图片本来就在 R2，随时可再取。只做一次。----
+if [ -n "${R2_ENDPOINT:-}" ] && [ "${PG_LEGACY_COPY:-0}" != "1" ] && [ ! -f "$DATA/.driver-purged" ]; then
+  echo "[pg] driver mode: purging stale local media copies under $DATA/images"
+  rm -rf "$DATA/images"/* 2>/dev/null || true
+  touch "$DATA/.driver-purged"
+fi
+
 # ---- 默认 config（首次启动写，永不覆盖已有）----
 if [ ! -f "$DATA/config/config.json" ]; then
   cp /opt/pigallery2-default-config.json "$DATA/config/config.json"
