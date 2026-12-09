@@ -393,6 +393,16 @@ function build(cfg, ctx) {
 
     const listing = await listAll(cfg, keyPrefix, '/');
 
+    // 同步进虚拟文件视图：应用后续 stat/exists 直接命中，不再单独探测
+    ctx.pathIndex.set(relPart, { dir: true, size: 0, mtime: 0 });
+    for (const d of listing.dirs) {
+      const r = d.slice(cfg.prefix.length).replace(/\/+$/, '');
+      if (r) ctx.pathIndex.set(r, { dir: true, size: 0, mtime: 0 });
+    }
+    for (const f of listing.files) {
+      ctx.pathIndex.set(f.key.slice(cfg.prefix.length), { dir: false, size: f.size, mtime: f.mtime });
+    }
+
     let lastModified = 0;
     for (const f of listing.files) if (f.mtime > lastModified) lastModified = f.mtime;
 
@@ -570,6 +580,100 @@ async function materialize(cfg, mediaPath) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 虚拟文件视图
+ * 应用里还有几处直接问本地磁盘"这个目录/文件在不在"：
+ *   GalleryMWs.listDirectory → fsp.stat(dir).isDirectory()
+ *   RenderingMWs / 缩略图     → fsp.stat(media).size/mtime
+ * 远端驱动下这些必须由对象存储回答，否则一律 DIRECTORY_NOT_FOUND。
+ * 只对 images 根目录以内的路径生效，根目录外原样走本地。
+ * ------------------------------------------------------------------ */
+function installVfs(cfg, ctx) {
+  const index = ctx.pathIndex; // relPath -> {dir, size, mtime}
+  const fsMod = require('node:fs');
+  const rawFsp = fsMod.promises;
+  const rawStatSync = fsMod.statSync;
+  const rawExistsSync = fsMod.existsSync;
+
+  function makeStats(dir, size, mtime) {
+    const d = new Date(mtime || Date.now());
+    return {
+      size: dir ? 0 : size || 0,
+      mtime: d,
+      ctime: d,
+      atime: d,
+      birthtime: d,
+      mtimeMs: d.getTime(),
+      ctimeMs: d.getTime(),
+      atimeMs: d.getTime(),
+      birthtimeMs: d.getTime(),
+      mode: dir ? 0o40755 : 0o100644,
+      isDirectory: () => !!dir,
+      isFile: () => !dir,
+      isSymbolicLink: () => false,
+      isBlockDevice: () => false,
+      isCharacterDevice: () => false,
+      isFIFO: () => false,
+      isSocket: () => false,
+    };
+  }
+
+  /** 远端探测：rel 是目录还是文件；顺带把父目录下一层写进索引 */
+  async function probe(rel) {
+    if (index.has(rel)) return index.get(rel);
+    const clean = rel.replace(/\/+$/, '');
+    if (clean === '') {
+      index.set('', { dir: true, size: 0, mtime: 0 });
+      return index.get('');
+    }
+    const parent = clean.indexOf('/') === -1 ? '' : clean.slice(0, clean.lastIndexOf('/'));
+    const listing = await listAll(cfg, cfg.prefix + (parent ? parent + '/' : ''), '/');
+    for (const d of listing.dirs) {
+      const r = d.slice(cfg.prefix.length).replace(/\/+$/, '');
+      index.set(r, { dir: true, size: 0, mtime: 0 });
+    }
+    for (const f of listing.files) {
+      index.set(f.key.slice(cfg.prefix.length), { dir: false, size: f.size, mtime: f.mtime });
+    }
+    // 目录的 mtime 用子项最大 mtime 近似
+    let maxM = 0;
+    const childPrefix = cfg.prefix + (clean ? clean + '/' : '');
+    for (const [k, v] of index) if (k.startsWith(childPrefix)) maxM = Math.max(maxM, v.mtime || 0);
+    const hit = index.get(clean);
+    if (hit && hit.dir) hit.mtime = maxM;
+    return hit || null;
+  }
+
+  async function statShim(p, opts) {
+    const rel = typeof p === 'string' ? toRel(cfg, p) : null;
+    if (rel === null) return rawFsp.stat.call(rawFsp, p, opts);
+    try {
+      const e = await probe(rel);
+      if (e) return makeStats(e.dir, e.size, e.mtime);
+    } catch (err) {
+      ctx.log.silly(LOG + ' vfs stat 探测失败 ' + rel + ': ' + String(err && err.message));
+    }
+    return rawFsp.stat.call(rawFsp, p, opts);
+  }
+
+  rawFsp.stat = statShim;
+  rawFsp.lstat = statShim;
+  fsMod.statSync = function (p, opts) {
+    const rel = typeof p === 'string' ? toRel(cfg, p) : null;
+    const e = rel === null ? null : index.get(rel);
+    if (e) return makeStats(e.dir, e.size, e.mtime);
+    return rawStatSync.call(fsMod, p, opts);
+  };
+  fsMod.existsSync = function (p) {
+    const rel = typeof p === 'string' ? toRel(cfg, p) : null;
+    if (rel === null) return rawExistsSync.call(fsMod, p);
+    const e = index.get(rel);
+    if (e) return true;
+    return rawExistsSync.call(fsMod, p);
+  };
+  ctx.log.info(LOG + ' 虚拟文件视图已挂载（images 根目录内的 stat/exists 由 R2 回答）');
+}
+
+/* ------------------------------------------------------------------ *
  * 索引任务接管
  * 原版 IndexingJob.step() 先 fs.existsSync(本地目录) 再 statSync 判断变更，
  * 远端驱动下本地没有对应目录，整棵子树都会被 "Directory does not exist" 跳过。
@@ -636,7 +740,7 @@ module.exports.init = async (extension) => {
     return;
   }
 
-  const ctx = { log, sizeCache: new Map() };
+  const ctx = { log, sizeCache: new Map(), pathIndex: new Map() };
   const impl = build(cfg, ctx);
 
   log.info(LOG + ' 远端存储驱动已启用: ' + cfg.bucket + '/' + cfg.prefix + ' -> ' + cfg.imageFolder +
@@ -653,6 +757,9 @@ module.exports.init = async (extension) => {
   const patchState = patchIndexingJob(ctx);
   if (patchState === 'patched' || patchState === 'already') log.info(LOG + ' 索引任务接管: ' + patchState);
   else log.error(LOG + ' 索引任务接管失败: ' + patchState);
+
+  // 目录/文件存在性：让应用看到的 images 目录跟 R2 一致
+  installVfs(cfg, ctx);
 
   extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
     try {
