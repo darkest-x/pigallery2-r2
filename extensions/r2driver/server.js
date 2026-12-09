@@ -185,7 +185,8 @@ async function listAll(cfg, prefix, delimiter) {
   const dirs = [];
   const files = [];
   let token = '';
-  for (let i = 0; i < 25; i++) {
+  // 不设页数上限：全量 LIST 时 40949 张要 41 页，原来的 25 页会静默截断
+  for (let i = 0; i < 5000; i++) {
     const q = [['list-type', '2'], ['max-keys', '1000'], ['prefix', prefix]];
     if (delimiter) q.push(['delimiter', delimiter]);
     if (token) q.push(['continuation-token', token]);
@@ -852,7 +853,7 @@ function installThumbMirror(cfg, ctx) {
   }
 
   // 后台跑，别拖慢启动
-  (async () => {
+  ctx.thumbPrimePromise = (async () => {
     await primeIndex();
     try {
       await backfill();
@@ -863,6 +864,118 @@ function installThumbMirror(cfg, ctx) {
 
   ctx.log.info(LOG + ' 缩略图镜像已启用: ' + tcRoot + ' <-> ' + cfg.thumbPrefix +
     '（purge=' + cfg.thumbPurge + '）');
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * 缩略图预热：把 images/ 里所有图都渲染一遍并回写 pg2thumb/
+ * 目的：不是"提前算好省 CPU"，而是让第一次访问任何目录都不用等渲染。
+ * 可断点续跑 —— 每次启动先靠 thumbSet（LIST pg2thumb/）判断哪些已有。
+ * ------------------------------------------------------------------ */
+async function runWarmup(cfg, ctx, size, conc) {
+  const PhotoProcessing = require(APP + 'backend/model/fileaccess/fileprocessing/PhotoProcessing.js')
+    .PhotoProcessing;
+  const { createRequire } = require('node:module');
+  const appRequire = createRequire('/app/src/backend/index.js');
+  const sharp = appRequire('sharp');
+
+  const IMG_RE = /\.(webp|jpe?g|png|gif|bmp|avif|heic|heif|tiff?)$/i;
+  const quality = Number(process.env.PG_THUMB_QUALITY || 70);
+  const tcRoot = ctx.tcRoot;
+
+  ctx.log.info(LOG + ' 预热：开始列 images/ ...');
+  if (ctx.thumbPrimePromise) {
+    await ctx.thumbPrimePromise.catch(() => {});
+  }
+  const listing = await listAll(cfg, cfg.prefix, '');
+  const photos = listing.files.filter((f) => IMG_RE.test(f.key));
+  const other = listing.files.length - photos.length;
+  ctx.log.info(LOG + ' 预热：候选 ' + photos.length + ' 张（跳过非图片 ' + other + ' 个对象）');
+
+  let done = 0;
+  let made = 0;
+  let skipped = 0;
+  let failed = 0;
+  const t0 = Date.now();
+
+  function relOfThumb(abs) {
+    if (!tcRoot) return null;
+    const root = tcRoot.endsWith(path.sep) ? tcRoot : tcRoot + path.sep;
+    if (!abs.startsWith(root)) return null;
+    return abs.slice(root.length).split(path.sep).join('/');
+  }
+
+  await pool(photos, conc, async (f) => {
+    done++;
+    const rel = f.key.slice(cfg.prefix.length);
+    let outPath = null;
+    try {
+      outPath = PhotoProcessing.generateConvertedPath(path.join(cfg.imageFolder, rel), size);
+    } catch (e) {
+      failed++;
+      return;
+    }
+    const thumbRel = relOfThumb(path.resolve(outPath));
+    if (thumbRel && ctx.thumbSet.has(thumbRel)) {
+      skipped++;
+      return;
+    }
+    try {
+      const buf = await getObject(cfg, f.key);
+      if (!buf) {
+        failed++;
+        return;
+      }
+      const out = await sharp(buf, { limitInputPixels: 268402689 })
+        .rotate()
+        .resize(size, size, { fit: 'cover', position: 'centre' })
+        .webp({ quality, smartSubsample: true })
+        .toBuffer();
+      await fsp.mkdir(path.dirname(outPath), { recursive: true });
+      await fsp.writeFile(outPath, out);
+      if (ctx.uploadThumb) await ctx.uploadThumb(outPath);
+      made++;
+      if (String(process.env.PG_WARM_KEEP_LOCAL || '0') !== '1') {
+        await fsp.unlink(outPath).catch(() => {});
+      }
+    } catch (e) {
+      failed++;
+      if (failed <= 8) ctx.log.warn(LOG + ' 预热失败 ' + rel + ': ' + String(e && e.message));
+    }
+    if (done % 500 === 0) {
+      const secs = (Date.now() - t0) / 1000;
+      const rate = (done / secs).toFixed(1);
+      const etaMin = ((photos.length - done) / (done / secs) / 60).toFixed(0);
+      ctx.log.info(LOG + ' 预热进度 ' + done + '/' + photos.length +
+        '：新生成 ' + made + '，已在 R2 ' + skipped + '，失败 ' + failed +
+        '，' + rate + '/s，剩余约 ' + etaMin + ' 分钟');
+    }
+  });
+
+  const secs = ((Date.now() - t0) / 1000 / 60).toFixed(1);
+  ctx.log.info(LOG + ' 预热完成：' + photos.length + ' 张，新生成 ' + made +
+    '，已在 R2 ' + skipped + '，失败 ' + failed + '，耗时 ' + secs + ' 分钟');
+  ctx.warmDone = true;
+}
+
+function installWarmup(cfg, ctx) {
+  if (String(process.env.PG_WARM || '0') !== '1') return false;
+  if (ctx.__warmInstalled) return true;
+  ctx.__warmInstalled = true;
+  if (!ctx.tcRoot || typeof ctx.uploadThumb !== 'function') {
+    ctx.log.error(LOG + ' 预热跳过：缩略图镜像未就绪');
+    return false;
+  }
+  const size = Number(process.env.PG_THUMB_SIZE || 240);
+  const conc = Math.max(1, Math.min(6, Number(process.env.PG_WARM_CONCURRENCY || 3)));
+  const delay = Math.max(5, Number(process.env.PG_WARM_DELAY || 90)) * 1000;
+  setTimeout(() => {
+    runWarmup(cfg, ctx, size, conc).catch((e) =>
+      ctx.log.error(LOG + ' 预热异常终止: ' + (e && e.stack ? e.stack : e))
+    );
+  }, delay);
+  ctx.log.info(LOG + ' 预热已排程：' + (delay / 1000) + 's 后开始，尺寸 ' + size +
+    '，并发 ' + conc + '，远端已有 ' + ctx.thumbSet.size + ' 个');
   return true;
 }
 
@@ -1062,6 +1175,9 @@ module.exports.init = async (extension) => {
 
   // 原图下载：res.sendFile 的落地点换成 R2 对象
   installSendFileHook(cfg, ctx);
+
+  // 缩略图预热（PG_WARM=1 时生效，可断点续跑）
+  installWarmup(cfg, ctx);
 
   extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
     try {
