@@ -21,7 +21,7 @@ const fsp = fs.promises;
 const crypto = require('node:crypto');
 
 const LOG = '[r2driver]';
-const TMP_DIR = '/app/data/tmp/r2cache';
+const TMP_DIR = process.env.PG_TMP_DIR || '/tmp/r2cache';
 const RANGE_BYTES = 256 * 1024;
 const META_PREFIX = 'pg2meta/';
 const CONCURRENCY = 8;
@@ -564,6 +564,70 @@ function build(cfg, ctx) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 原图/媒体下载：res.sendFile 会真的去 stat 一个本地文件
+ * 远端驱动下先把 R2 对象落到临时文件，再交给 express 的 sendFile 去流式发送，
+ * 响应结束就删掉临时文件。临时目录放在容器 /tmp（不进 500MB 卷）。
+ * ------------------------------------------------------------------ */
+function installSendFileHook(cfg, ctx) {
+  let express = null;
+  for (const cand of ['/app/node_modules/express', 'express']) {
+    try {
+      express = require(cand);
+      break;
+    } catch (e) {
+      express = null;
+    }
+  }
+  if (!express) {
+    ctx.log.warn(LOG + ' require(express) 失败，原图下载仍走本地磁盘');
+    return false;
+  }
+  const proto = express.response;
+  if (!proto || proto.__r2sendfile) return true;
+  const origSendFile = proto.sendFile;
+  const inflight = new Map();
+
+  async function toTmp(fullPath) {
+    const key = String(fullPath);
+    if (inflight.has(key)) return inflight.get(key);
+    const p = materialize(cfg, fullPath).finally(() => inflight.delete(key));
+    inflight.set(key, p);
+    return p;
+  }
+
+  proto.sendFile = function (filePath, options, callback) {
+    const rel = typeof filePath === 'string' ? toRel(cfg, filePath) : null;
+    if (rel === null) return origSendFile.apply(this, arguments);
+
+    const res = this;
+    const opts = typeof options === 'function' ? undefined : options;
+    const cb = typeof options === 'function' ? options : callback;
+
+    toTmp(filePath)
+      .then((tmp) => {
+        if (!tmp) {
+          const err = new Error('ENOENT: r2 object not found: ' + rel);
+          if (cb) return cb(err);
+          return res.status(404).json({ error: { code: 50, message: String(err.message) } });
+        }
+        const cleanup = () => fsp.unlink(tmp).catch(() => {});
+        res.once('finish', cleanup);
+        res.once('close', cleanup);
+        origSendFile.call(res, tmp, opts, cb);
+      })
+      .catch((e) => {
+        ctx.log.warn(LOG + ' 原图落地失败 ' + rel + ': ' + String(e && e.message));
+        if (cb) return cb(e);
+        res.status(500).json({ error: { code: 50, message: String(e && e.message) } });
+      });
+    return res;
+  };
+  proto.__r2sendfile = true;
+  ctx.log.info(LOG + ' 媒体发送已接管（res.sendFile → R2 对象 → 临时文件 → 流式发送）');
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
  * 缩略图：把 R2 对象落到临时文件，交给应用自己的 sharp 流程
  * ------------------------------------------------------------------ */
 
@@ -760,6 +824,9 @@ module.exports.init = async (extension) => {
 
   // 目录/文件存在性：让应用看到的 images 目录跟 R2 一致
   installVfs(cfg, ctx);
+
+  // 原图下载：res.sendFile 的落地点换成 R2 对象
+  installSendFileHook(cfg, ctx);
 
   extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
     try {
