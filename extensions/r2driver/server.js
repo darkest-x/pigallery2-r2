@@ -195,7 +195,29 @@ async function getRange(cfg, key, bytes) {
 }
 async function putObject(cfg, key, body, contentType) {
   const r = await s3(cfg, 'PUT', key, { body, contentType: contentType || 'application/octet-stream' });
-  return r.ok;
+  if (!r.ok) {
+    // 不能静默：PUT 失败必须带状态码抛出，否则 sidecar 永远写不进去还看不出原因
+    let detail = '';
+    try {
+      detail = (await r.text()).slice(0, 300);
+    } catch (e) {
+      detail = String(e && e.message);
+    }
+    const err = new Error('PUT ' + key + ' -> ' + r.status + ' ' + detail);
+    err.status = r.status;
+    throw err;
+  }
+  return true;
+}
+
+/** 启动自检：确认这个 bucket 真的可写 */
+async function probeWritable(cfg) {
+  try {
+    await putObject(cfg, cfg.metaPrefix + '.probe.json', Buffer.from(JSON.stringify({ t: Date.now() })), 'application/json');
+    return true;
+  } catch (e) {
+    return String(e && e.message);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -460,6 +482,7 @@ function build(cfg, ctx) {
       const alive = new Set(photos.map((p) => p.name));
       for (const k of Object.keys(side.files)) if (!alive.has(k)) delete side.files[k];
       await saveSidecar(relPart, side);
+      ctx.log.info(LOG + ' sidecar saved /' + relPart + ' files=' + Object.keys(side.files).length);
     }
 
     // ---- 组装 DTO ----
@@ -565,6 +588,13 @@ module.exports.init = async (extension) => {
   log.info(LOG + ' 远端存储驱动已启用: ' + cfg.bucket + '/' + cfg.prefix + ' -> ' + cfg.imageFolder +
     '（索引 sidecar: ' + cfg.metaPrefix + '，写回=' + cfg.writeMeta + '）');
 
+  // 启动自检：桶可写才谈得上把索引持久化到远端
+  if (cfg.writeMeta) {
+    const probe = await probeWritable(cfg);
+    if (probe === true) log.info(LOG + ' 写入自检通过: ' + cfg.metaPrefix + '.probe.json');
+    else log.error(LOG + ' 写入自检失败（sidecar 将无法保存）: ' + probe);
+  }
+
   extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
     try {
       const dto = await impl.scanDir(input[0], input[1] || {});
@@ -634,5 +664,5 @@ module.exports.cleanUp = async () => {
 };
 
 // 供离线自测（不影响应用加载）
-module.exports.__internal = { readEnv, s3, listAll, getObject, getRange, putObject };
+module.exports.__internal = { readEnv, s3, listAll, getObject, getRange, putObject, probeWritable };
 
