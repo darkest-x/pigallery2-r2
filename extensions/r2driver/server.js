@@ -1,0 +1,638 @@
+'use strict';
+/**
+ * r2driver — PiGallery2 的 R2/S3 存储驱动扩展（真正把远端当磁盘用）。
+ *
+ * 接管三个应用内部步骤：
+ *   DiskManager.scanDirectory        → 列 R2 前缀，不再读本地磁盘
+ *   MetadataLoader.loadPhotoMetadata → 读目录级 sidecar（pg2meta/…/meta.json），
+ *                                      缺失时只取对象头部 256KB 抽尺寸/EXIF 并回写 sidecar
+ *   ImageRenderer.render             → 渲染缩略图时按需把原图落到临时文件，渲染完立即删除
+ *
+ * 索引（目录清单 + 尺寸/日期）随图片一起存在 R2 的 pg2meta/ 前缀里：
+ * 换任何平台重建索引 = 每目录 1 次 LIST + 1 次小 GET，不用重下原图。
+ * 本地只剩 sqlite 与缩略图缓存。
+ *
+ * 无 package.json：避免应用执行 npm install，只依赖应用自带的 node_modules。
+ */
+
+const path = require('node:path');
+const fs = require('node:fs');
+const fsp = fs.promises;
+const crypto = require('node:crypto');
+
+const LOG = '[r2driver]';
+const TMP_DIR = '/app/data/tmp/r2cache';
+const RANGE_BYTES = 256 * 1024;
+const META_PREFIX = 'pg2meta/';
+const CONCURRENCY = 8;
+
+const PHOTO_EXT = new Set([
+  '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', '.gif', '.bmp',
+  '.tif', '.tiff', '.avif', '.heic', '.heif', '.jxl', '.ico',
+]);
+const VIDEO_EXT = new Set([
+  '.mp4', '.m4v', '.mov', '.avi', '.mkv', '.webm', '.wmv', '.flv', '.3gp', '.mpg', '.mpeg',
+]);
+const META_EXT = new Set(['.gpx', '.md']);
+const SKIP_EXT = new Set(['.csv', '.pg2conf', '.db', '.json', '.tmp']);
+
+/* ------------------------------------------------------------------ *
+ * 环境
+ * ------------------------------------------------------------------ */
+
+function readEnv() {
+  const env = process.env;
+  let prefix = (env.R2_PREFIX || 'images/').replace(/^\/+/, '');
+  if (prefix && !prefix.endsWith('/')) prefix += '/';
+  return {
+    endpoint: (env.R2_ENDPOINT || '').replace(/\/+$/, ''),
+    bucket: env.R2_BUCKET || 'pigallery2',
+    ak: env.R2_ACCESS_KEY_ID || '',
+    sk: env.R2_SECRET_ACCESS_KEY || '',
+    region: env.R2_REGION || 'auto',
+    prefix: prefix,
+    metaPrefix: env.R2_META_PREFIX || META_PREFIX,
+    imageFolder: path.resolve(env.PG_IMAGE_FOLDER || '/app/data/images'),
+    videoEnabled: String(env.PG_VIDEO || '0') === '1',
+    writeMeta: String(env.PG_META_WRITE || '1') === '1',
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * SigV4
+ * ------------------------------------------------------------------ */
+
+function hmac(key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+function sha256hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+function rfc(s) {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+function encodeKey(key) {
+  return key.split('/').map(rfc).join('/');
+}
+
+const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+async function s3(cfg, method, key, opts) {
+  opts = opts || {};
+  const host = new URL(cfg.endpoint).host;
+  const now = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const datestamp = now.slice(0, 8);
+  const payload = opts.body || null;
+  const payloadHash = payload ? sha256hex(payload) : EMPTY_SHA;
+
+  const pairs = (opts.query || []).slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const cq = pairs.map((p) => rfc(p[0]) + '=' + rfc(p[1])).join('&');
+
+  // canonical headers 必须按 header 名字母序拼（content-type < host < range < x-amz-*）
+  const hdr = [];
+  if (opts.contentType) hdr.push(['content-type', opts.contentType]);
+  if (opts.range) hdr.push(['range', opts.range]);
+  hdr.push(['host', host]);
+  hdr.push(['x-amz-content-sha256', payloadHash]);
+  hdr.push(['x-amz-date', now]);
+  hdr.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const ch = hdr.map((p) => p[0] + ':' + p[1] + '\n').join('');
+  const signedHeaders = hdr.map((p) => p[0]).join(';');
+
+  const pathEncoded = '/' + cfg.bucket + (key ? '/' + encodeKey(key) : '');
+  const canonical = [method, pathEncoded, cq, ch, signedHeaders, payloadHash].join('\n');
+  const scope = datestamp + '/' + cfg.region + '/s3/aws4_request';
+  const sts = ['AWS4-HMAC-SHA256', now, scope, sha256hex(canonical)].join('\n');
+
+  let k = hmac('AWS4' + cfg.sk, datestamp);
+  k = hmac(k, cfg.region);
+  k = hmac(k, 's3');
+  k = hmac(k, 'aws4_request');
+  const sig = crypto.createHmac('sha256', k).update(sts).digest('hex');
+
+  const headers = {
+    'x-amz-date': now,
+    'x-amz-content-sha256': payloadHash,
+    authorization:
+      'AWS4-HMAC-SHA256 Credential=' + cfg.ak + '/' + scope +
+      ', SignedHeaders=' + signedHeaders + ', Signature=' + sig,
+  };
+  if (opts.contentType) headers['content-type'] = opts.contentType;
+  if (opts.range) headers.range = opts.range;
+
+  return fetch(cfg.endpoint + pathEncoded + (cq ? '?' + cq : ''), {
+    method,
+    headers,
+    body: payload || undefined,
+  });
+}
+
+/* ------------------------------------------------------------------ *
+ * 列表 / 对象
+ * ------------------------------------------------------------------ */
+
+function decodeXml(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .replace(/&amp;/g, '&');
+}
+function tagAll(xml, name) {
+  const out = [];
+  const re = new RegExp('<' + name + '>([\\s\\S]*?)</' + name + '>', 'g');
+  let m;
+  while ((m = re.exec(xml)) !== null) out.push(m[1]);
+  return out;
+}
+function tag(xml, name) {
+  const m = xml.match(new RegExp('<' + name + '>([\\s\\S]*?)</' + name + '>'));
+  return m ? m[1] : null;
+}
+
+async function listAll(cfg, prefix, delimiter) {
+  const dirs = [];
+  const files = [];
+  let token = '';
+  for (let i = 0; i < 25; i++) {
+    const q = [['list-type', '2'], ['max-keys', '1000'], ['prefix', prefix]];
+    if (delimiter) q.push(['delimiter', delimiter]);
+    if (token) q.push(['continuation-token', token]);
+    const r = await s3(cfg, 'GET', '', { query: q });
+    if (!r.ok) throw new Error('LIST ' + r.status + ' ' + (await r.text()).slice(0, 200));
+    const xml = await r.text();
+    for (const p of tagAll(xml, 'CommonPrefixes')) {
+      const v = decodeXml(tag(p, 'Prefix') || '');
+      if (v) dirs.push(v);
+    }
+    for (const c of tagAll(xml, 'Contents')) {
+      const key = decodeXml(tag(c, 'Key') || '');
+      if (!key || key.endsWith('/')) continue;
+      files.push({
+        key,
+        size: Number(tag(c, 'Size') || 0),
+        mtime: Date.parse(tag(c, 'LastModified') || '') || 0,
+      });
+    }
+    if ((tag(xml, 'IsTruncated') || '').toLowerCase() !== 'true') break;
+    token = decodeXml(tag(xml, 'NextContinuationToken') || '');
+    if (!token) break;
+  }
+  return { dirs, files };
+}
+
+async function getObject(cfg, key) {
+  const r = await s3(cfg, 'GET', key, {});
+  if (!r.ok) return null;
+  return Buffer.from(await r.arrayBuffer());
+}
+async function getRange(cfg, key, bytes) {
+  const r = await s3(cfg, 'GET', key, { range: 'bytes=0-' + (bytes - 1) });
+  if (!r.ok) return null;
+  return Buffer.from(await r.arrayBuffer());
+}
+async function putObject(cfg, key, body, contentType) {
+  const r = await s3(cfg, 'PUT', key, { body, contentType: contentType || 'application/octet-stream' });
+  return r.ok;
+}
+
+/* ------------------------------------------------------------------ *
+ * 应用内部模块（只读不改）
+ * ------------------------------------------------------------------ */
+
+const APP = '/app/src/';
+function getDiskManager() {
+  return require(APP + 'backend/model/fileaccess/DiskManager.js').DiskManager;
+}
+function getMetadataLoader() {
+  return require(APP + 'backend/model/fileaccess/MetadataLoader.js').MetadataLoader;
+}
+function getConfig() {
+  return require(APP + 'common/config/private/Config.js').Config;
+}
+let NO_PROJECTION = null;
+function getNoProjectionKey() {
+  if (NO_PROJECTION !== null) return NO_PROJECTION;
+  try {
+    NO_PROJECTION = require(APP + 'backend/model/database/SessionManager.js').SessionManager.NO_PROJECTION_KEY;
+  } catch (e) {
+    NO_PROJECTION = 'NO_PROJECTION';
+  }
+  return NO_PROJECTION;
+}
+function imageSizeOf(buf) {
+  const mod = require('image-size');
+  const fn = typeof mod === 'function' ? mod : mod.imageSize || mod.default;
+  return fn(buf);
+}
+
+/* ------------------------------------------------------------------ *
+ * 路径
+ * ------------------------------------------------------------------ */
+
+function toRel(cfg, fullPath) {
+  const p = path.resolve(fullPath);
+  const base = cfg.imageFolder;
+  if (p === base) return '';
+  if (!p.startsWith(base + path.sep)) return null;
+  return p.slice(base.length + 1).split(path.sep).join('/');
+}
+
+async function pool(items, limit, fn) {
+  const out = new Array(items.length);
+  let i = 0;
+  const runners = [];
+  for (let s = 0; s < Math.min(limit, items.length); s++) {
+    runners.push((async () => {
+      for (;;) {
+        const idx = i++;
+        if (idx >= items.length) return;
+        try {
+          out[idx] = await fn(items[idx], idx);
+        } catch (e) {
+          out[idx] = null;
+        }
+      }
+    })());
+  }
+  await Promise.all(runners);
+  return out;
+}
+
+/* ------------------------------------------------------------------ *
+ * 扩展主体
+ * ------------------------------------------------------------------ */
+
+function build(cfg, ctx) {
+  const sizeCache = ctx.sizeCache; // relPath -> {size, mtime}
+  const sidecarCache = new Map(); // relPart -> meta object
+
+  function sidecarKey(relPart) {
+    return cfg.metaPrefix + (relPart ? relPart + '/' : '') + 'meta.json';
+  }
+
+  async function loadSidecar(relPart) {
+    if (sidecarCache.has(relPart)) return sidecarCache.get(relPart);
+    let data = null;
+    try {
+      const buf = await getObject(cfg, sidecarKey(relPart));
+      if (buf) {
+        const parsed = JSON.parse(buf.toString('utf8'));
+        if (parsed && typeof parsed === 'object' && parsed.files) data = parsed;
+      }
+    } catch (e) {
+      ctx.log.silly(LOG + ' sidecar read skip ' + relPart + ': ' + String(e && e.message));
+    }
+    sidecarCache.set(relPart, data);
+    return data;
+  }
+
+  async function saveSidecar(relPart, obj) {
+    if (!cfg.writeMeta) return;
+    try {
+      await putObject(cfg, sidecarKey(relPart), Buffer.from(JSON.stringify(obj)), 'application/json');
+      sidecarCache.set(relPart, obj);
+    } catch (e) {
+      ctx.log.warn(LOG + ' sidecar write failed ' + relPart + ': ' + String(e && e.message));
+    }
+  }
+
+  /** 头部 256KB + exifr，抽出 gallery 需要的尺寸/日期 */
+  async function extractMeta(relPath, fallback) {
+    const key = cfg.prefix + relPath;
+    const record = {
+      size: fallback.size || 0,
+      mtime: fallback.mtime || 0,
+      w: 0,
+      h: 0,
+      date: fallback.mtime || 0,
+    };
+    let buf = null;
+    try {
+      buf = await getRange(cfg, key, RANGE_BYTES);
+    } catch (e) {
+      return record;
+    }
+    if (!buf || !buf.length) return record;
+    if (!record.size) record.size = buf.length;
+
+    try {
+      const dim = imageSizeOf(buf);
+      if (dim && dim.width && dim.height) {
+        record.w = dim.width;
+        record.h = dim.height;
+      }
+    } catch (e) {
+      /* 头部不含尺寸信息 */
+    }
+
+    try {
+      const exifr = require('exifr');
+      const exif = await exifr.parse(buf, {
+        tiff: true, xmp: true, icc: false, jfif: false, ihdr: true, iptc: true,
+        exif: true, gps: true, makerNote: true, reviveValues: false,
+        translateValues: false, mergeOutput: false,
+      });
+      if (exif) {
+        const md = {
+          size: { width: record.w || 0, height: record.h || 0 },
+          creationDate: record.mtime || 0,
+          fileSize: record.size || 0,
+        };
+        getMetadataLoader().mapMetadata(md, exif, true);
+        if (md.size.width) record.w = md.size.width;
+        if (md.size.height) record.h = md.size.height;
+        if (md.creationDate) record.date = md.creationDate;
+      }
+    } catch (e) {
+      ctx.log.silly(LOG + ' exif skip ' + relPath + ': ' + String(e && e.message));
+    }
+    return record;
+  }
+
+  function toPhotoMetadata(rec) {
+    return {
+      size: { width: rec.w || 1, height: rec.h || 1 },
+      creationDate: rec.date || rec.mtime || 0,
+      fileSize: rec.size || 0,
+    };
+  }
+
+  async function scanDir(relDir, settings) {
+    settings = settings || {};
+    const DiskManager = getDiskManager();
+    const Config = getConfig();
+    const rel = DiskManager.normalizeDirPath(relDir || '');
+    const dto = DiskManager.getDTOFromPath(rel);
+    const relPart = rel.replace(/^\.\/?/, '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const keyPrefix = cfg.prefix + (relPart ? relPart + '/' : '');
+
+    const listing = await listAll(cfg, keyPrefix, '/');
+
+    let lastModified = 0;
+    for (const f of listing.files) if (f.mtime > lastModified) lastModified = f.mtime;
+
+    const directory = {
+      id: null,
+      parent: null,
+      name: dto.name,
+      path: dto.path,
+      lastModified: lastModified || Date.now(),
+      directories: [],
+      isPartial: settings.coverOnly === true,
+      media: [],
+      metaFile: [],
+      cache: {
+        projectionKey: getNoProjectionKey(),
+        mediaCount: 0,
+        cover: null,
+        valid: false,
+      },
+    };
+    if (!settings.coverOnly) directory.lastScanned = Date.now();
+
+    // ---- 子目录 ----
+    if (!settings.noDirectory && settings.coverOnly !== true) {
+      for (const childPrefix of listing.dirs) {
+        const childName = childPrefix.slice(keyPrefix.length).replace(/\/$/, '');
+        if (!childName || childName.indexOf('/') !== -1) continue;
+        try {
+          if (await DiskManager.excludeDir({
+            name: childName,
+            parentDirRelativeName: rel,
+            parentDirAbsoluteName: path.join(cfg.imageFolder, rel),
+          })) continue;
+          const childRel = relPart ? relPart + '/' + childName : childName;
+          directory.directories.push(await scanDir(childRel, { coverOnly: true }));
+        } catch (e) {
+          ctx.log.warn(LOG + ' 子目录扫描失败 ' + childPrefix + ': ' + String(e && e.message));
+        }
+      }
+    }
+
+    // ---- 本目录文件 ----
+    const photos = [];
+    const videos = [];
+    const metas = [];
+    for (const f of listing.files) {
+      const name = f.key.slice(keyPrefix.length);
+      if (!name || name.indexOf('/') !== -1) continue;
+      const ext = path.extname(name).toLowerCase();
+      if (SKIP_EXT.has(ext)) continue;
+      if (DiskManager.excludeFile(name)) continue;
+      const relPath = relPart ? relPart + '/' + name : name;
+      sizeCache.set(relPath, { size: f.size, mtime: f.mtime });
+      if (PHOTO_EXT.has(ext)) photos.push({ name, relPath, ...f });
+      else if (VIDEO_EXT.has(ext)) videos.push({ name, relPath, ...f });
+      else if (META_EXT.has(ext)) metas.push({ name, ext });
+    }
+
+    // 目录级 sidecar：一次读取，拿到本目录所有照片的尺寸/日期
+    let side = await loadSidecar(relPart);
+    let dirty = false;
+    if (!side) {
+      side = { v: 1, files: {} };
+      sidecarCache.set(relPart, side);
+      dirty = true;
+    }
+
+    const needExtract = [];
+    for (const p of photos) {
+      const rec = side.files[p.name];
+      if (!rec || (p.size && rec.size !== p.size)) needExtract.push(p);
+    }
+
+    if (needExtract.length && !settings.noMetadata && settings.coverOnly !== true) {
+      const extracted = await pool(needExtract, CONCURRENCY, async (p) => {
+        const rec = await extractMeta(p.relPath, { size: p.size, mtime: p.mtime });
+        side.files[p.name] = rec;
+        return rec;
+      });
+      if (extracted.length) dirty = true;
+    } else if (settings.coverOnly !== true) {
+      // coverOnly 也允许懒抽一张做封面
+    }
+
+    if (settings.coverOnly !== true && dirty) {
+      // 清掉已经不存在的文件
+      const alive = new Set(photos.map((p) => p.name));
+      for (const k of Object.keys(side.files)) if (!alive.has(k)) delete side.files[k];
+      await saveSidecar(relPart, side);
+    }
+
+    // ---- 组装 DTO ----
+    if (settings.noPhoto !== true) {
+      for (const p of photos) {
+        const rec = side.files[p.name] || { size: p.size, mtime: p.mtime, w: 0, h: 0, date: p.mtime };
+        if (settings.coverOnly === true && photos.length && !directory.cache.cover) {
+          // 封面就绪即可，不展开全部
+        }
+        const metadata =
+          settings.noMetadata === true || settings.coverOnly === true
+            ? { size: { width: rec.w || 1, height: rec.h || 1 }, creationDate: rec.date || p.mtime, fileSize: p.size }
+            : toPhotoMetadata(rec);
+        const photo = { name: p.name, directory: null, metadata };
+        if (!directory.cache.cover) {
+          directory.cache.cover = Object.assign({}, photo, {
+            directory: { path: directory.path, name: directory.name },
+          });
+        }
+        directory.media.push(photo);
+        if (settings.coverOnly === true) break;
+      }
+    }
+
+    if (!cfg.videoEnabled) {
+      // 视频默认关闭（配置里 Media.Video.enabled=false）
+    } else if (settings.noVideo !== true && settings.coverOnly !== true) {
+      for (const v of videos) {
+        directory.media.push({
+          name: v.name,
+          directory: null,
+          metadata: { size: { width: 1, height: 1 }, bitRate: 0, duration: 0, creationDate: v.mtime, fileSize: v.size, fps: 0 },
+        });
+      }
+    }
+
+    if (settings.noMetaFile !== true && settings.coverOnly !== true) {
+      for (const m of metas) {
+        if (m.ext === '.gpx' && !Config.MetaFile.gpx) continue;
+        if (m.ext === '.md' && !Config.MetaFile.markdown) continue;
+        directory.metaFile.push({ name: m.name, directory: null });
+      }
+    }
+
+    directory.cache.mediaCount = directory.media.length;
+    return directory;
+  }
+
+  /** 单张读元数据（app 在扫描之外偶尔会调用） */
+  async function readOne(fullPath) {
+    const rel = toRel(cfg, fullPath);
+    if (rel === null) return null;
+    const relPart = rel.indexOf('/') === -1 ? '' : rel.slice(0, rel.lastIndexOf('/'));
+    const name = rel.slice(relPart ? relPart.length + 1 : 0);
+    const side = await loadSidecar(relPart);
+    const known = sizeCache.get(rel) || {};
+    if (side && side.files[name] && (!known.size || side.files[name].size === known.size)) {
+      return toPhotoMetadata(side.files[name]);
+    }
+    const rec = await extractMeta(rel, { size: known.size || 0, mtime: known.mtime || 0 });
+    if (side) {
+      side.files[name] = rec;
+      await saveSidecar(relPart, side);
+    }
+    return toPhotoMetadata(rec);
+  }
+
+  return { scanDir, readOne };
+}
+
+/* ------------------------------------------------------------------ *
+ * 缩略图：把 R2 对象落到临时文件，交给应用自己的 sharp 流程
+ * ------------------------------------------------------------------ */
+
+async function materialize(cfg, mediaPath) {
+  const rel = toRel(cfg, mediaPath);
+  if (rel === null) return null;
+  const buf = await getObject(cfg, cfg.prefix + rel);
+  if (!buf) return null;
+  await fsp.mkdir(TMP_DIR, { recursive: true });
+  const ext = path.extname(rel) || '.bin';
+  const tmp = path.join(TMP_DIR, crypto.createHash('sha1').update(cfg.prefix + rel).digest('hex') + ext);
+  await fsp.writeFile(tmp, buf);
+  return tmp;
+}
+
+/* ------------------------------------------------------------------ *
+ * 入口
+ * ------------------------------------------------------------------ */
+
+module.exports.init = async (extension) => {
+  const cfg = readEnv();
+  const log = extension.Logger;
+
+  if (!cfg.endpoint || !cfg.ak || !cfg.sk) {
+    log.warn(LOG + ' R2_ENDPOINT / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY 缺失，注入远端存储驱动被跳过');
+    return;
+  }
+
+  const ctx = { log, sizeCache: new Map() };
+  const impl = build(cfg, ctx);
+
+  log.info(LOG + ' 远端存储驱动已启用: ' + cfg.bucket + '/' + cfg.prefix + ' -> ' + cfg.imageFolder +
+    '（索引 sidecar: ' + cfg.metaPrefix + '，写回=' + cfg.writeMeta + '）');
+
+  extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
+    try {
+      const dto = await impl.scanDir(input[0], input[1] || {});
+      event.stopPropagation = true;
+      return dto;
+    } catch (e) {
+      log.error(LOG + ' scanDirectory 失败，退回本地磁盘: ' + String(e && e.stack));
+      return input;
+    }
+  });
+
+  extension.events.gallery.MetadataLoader.loadPhotoMetadata.before(async (input, event) => {
+    try {
+      if (toRel(cfg, input[0]) === null) return input;
+      const meta = await impl.readOne(input[0]);
+      if (!meta) return input;
+      event.stopPropagation = true;
+      return meta;
+    } catch (e) {
+      log.warn(LOG + ' 元数据失败 ' + input[0] + ': ' + String(e && e.message));
+      return input;
+    }
+  });
+
+  extension.events.gallery.MetadataLoader.loadVideoMetadata.before(async (input, event) => {
+    const rel = toRel(cfg, input[0]);
+    if (rel === null) return input;
+    const known = ctx.sizeCache.get(rel) || {};
+    event.stopPropagation = true;
+    return {
+      size: { width: 1, height: 1 },
+      bitRate: 0,
+      duration: 0,
+      creationDate: known.mtime || Date.now(),
+      fileSize: known.size || 0,
+      fps: 0,
+    };
+  });
+
+  extension.events.gallery.ImageRenderer.render.before(async (input) => {
+    const original = input[0];
+    if (!original || !original.mediaPath) return input; // SVG 图标等
+    try {
+      const tmp = await materialize(cfg, original.mediaPath);
+      if (!tmp) return input;
+      return [Object.assign({}, original, { mediaPath: tmp, __r2tmp: tmp }), input[1]];
+    } catch (e) {
+      log.warn(LOG + ' 取原图失败 ' + original.mediaPath + ': ' + String(e && e.message));
+      return input;
+    }
+  });
+
+  extension.events.gallery.ImageRenderer.render.after(async (data) => {
+    const arg = data && data.input && data.input[0];
+    const tmp = arg && arg.__r2tmp;
+    if (tmp) fsp.unlink(tmp).catch(() => {});
+    return data ? data.output : undefined;
+  });
+};
+
+module.exports.cleanUp = async () => {
+  try {
+    await fsp.rm(TMP_DIR, { recursive: true, force: true });
+  } catch (e) {
+    /* ignore */
+  }
+};
+
+// 供离线自测（不影响应用加载）
+module.exports.__internal = { readEnv, s3, listAll, getObject, getRange, putObject };
+

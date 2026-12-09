@@ -660,7 +660,14 @@
     "repositoryUrl": "https://raw.githubusercontent.com/bpatrik/pigallery2/master/extension/REPOSITORY.md",
     "//[folder]": "Folder where the app stores all extensions. Individual extensions live in their own sub-folders.",
     "folder": "/app/data/config/extensions",
-    "extensions": {},
+    "extensions": {
+      "r2driver": {
+        "enabled": true,
+        "ignoreAppVersion": true,
+        "path": "r2driver",
+        "configs": {}
+      }
+    },
     "//[cleanUpUnusedTables]": "Automatically removes all tables from the DB that are not used anymore.",
     "cleanUpUnusedTables": true
   },
