@@ -55,6 +55,15 @@ function readEnv() {
     imageFolder: path.resolve(env.PG_IMAGE_FOLDER || '/app/data/images'),
     videoEnabled: String(env.PG_VIDEO || '0') === '1',
     writeMeta: String(env.PG_META_WRITE || '1') === '1',
+    // 缩略图镜像：生成的缩略图回写 R2，本地只当缓存
+    thumbPrefix: (() => {
+      let p = (env.R2_THUMB_PREFIX || 'pg2thumb/').replace(/^\/+/, '');
+      if (p && !p.endsWith('/')) p += '/';
+      return p;
+    })(),
+    thumbMirror: String(env.PG_THUMB_MIRROR || '1') === '1',
+    // 上传成功后删本地（500MB 卷省空间；默认保留当缓存）
+    thumbPurge: String(env.PG_THUMB_PURGE || '0') === '1',
   };
 }
 
@@ -644,6 +653,191 @@ async function materialize(cfg, mediaPath) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 缩略图镜像：把 TempFolder/tc 下的缩略图当远端数据，本地只是缓存
+ *
+ * 读：fsp.access / fs.existsSync / fs.statSync 问 tc 里的文件时，
+ *     本地没有但 R2 有 → 拉回本地（缩略图几 KB，一次 GET）
+ * 写：ImageRenderer.render.after 拿到 outPath 后后台上传 pg2thumb/<rel>
+ * 启动：LIST pg2thumb/ 建内存索引；再把本地已有缩略图回填上去
+ * ------------------------------------------------------------------ */
+function installThumbMirror(cfg, ctx) {
+  if (!cfg.thumbMirror) {
+    ctx.log.info(LOG + ' 缩略图镜像已关闭（PG_THUMB_MIRROR=0）');
+    return false;
+  }
+  if (ctx.__thumbInstalled) return true;
+  ctx.__thumbInstalled = true;
+
+  let tcRoot = null;
+  try {
+    tcRoot = path.resolve(require(APP + 'ProjectPath.js').ProjectPath.TranscodedFolder);
+  } catch (e) {
+    ctx.log.warn(LOG + ' 取 TranscodedFolder 失败，缩略图镜像跳过: ' + String(e && e.message));
+    return false;
+  }
+  ctx.tcRoot = tcRoot;
+
+  const set = ctx.thumbSet;
+  const inflight = new Map();
+  const fsMod = require('node:fs');
+  const rawFsp = fsMod.promises;
+  const rawAccess = rawFsp.access;
+  const prevExistsSync = fsMod.existsSync;
+  const prevStatSync = fsMod.statSync;
+  const sep = path.sep;
+  const tcPrefix = tcRoot.endsWith(sep) ? tcRoot : tcRoot + sep;
+
+  function toThumbRel(p) {
+    if (typeof p !== 'string') return null;
+    const abs = path.resolve(p);
+    if (abs === tcRoot) return '';
+    if (!abs.startsWith(tcPrefix)) return null;
+    return abs.slice(tcPrefix.length).split(sep).join('/');
+  }
+
+  function keyOf(rel) {
+    return cfg.thumbPrefix + rel;
+  }
+
+  async function download(rel) {
+    if (!rel) return false;
+    if (inflight.has(rel)) return inflight.get(rel);
+    const p = (async () => {
+      const buf = await getObject(cfg, keyOf(rel));
+      if (!buf) return false;
+      const abs = path.join(tcRoot, rel);
+      await fsp.mkdir(path.dirname(abs), { recursive: true });
+      await fsp.writeFile(abs, buf);
+      ctx.thumbDownloaded++;
+      return true;
+    })().finally(() => inflight.delete(rel));
+    inflight.set(rel, p);
+    return p;
+  }
+
+  async function upload(absPath) {
+    const rel = toThumbRel(absPath);
+    if (!rel) return false;
+    if (set.has(rel)) return true;
+    if (inflight.has('u:' + rel)) return inflight.get('u:' + rel);
+    const p = (async () => {
+      try {
+        const buf = await fsp.readFile(absPath);
+        await putObject(cfg, keyOf(rel), buf, 'image/webp');
+        set.add(rel);
+        ctx.thumbUploaded++;
+        if (cfg.thumbPurge) await fsp.unlink(absPath).catch(() => {});
+        return true;
+      } catch (e) {
+        ctx.log.warn(LOG + ' 缩略图上传失败 ' + rel + ': ' + String(e && e.message));
+        return false;
+      } finally {
+        inflight.delete('u:' + rel);
+      }
+    })();
+    inflight.set('u:' + rel, p);
+    return p;
+  }
+  ctx.uploadThumb = upload;
+
+  // 读：本地缺失时从 R2 补齐
+  rawFsp.access = async function (p, mode) {
+    const rel = toThumbRel(p);
+    if (rel === null) return rawAccess.apply(rawFsp, arguments);
+    try {
+      return await rawAccess.call(rawFsp, p, mode);
+    } catch (e) {
+      if (!set.has(rel)) throw e;
+      if (await download(rel)) return;
+      throw e;
+    }
+  };
+
+  // 存在性：本地有 或 远端索引里有（不触发下载，列表请求才不会被打爆）
+  fsMod.existsSync = function (p) {
+    const rel = toThumbRel(p);
+    if (rel === null) return prevExistsSync.call(fsMod, p);
+    if (prevExistsSync.call(fsMod, p)) return true;
+    return set.has(rel);
+  };
+
+  fsMod.statSync = function (p, opts) {
+    const rel = toThumbRel(p);
+    if (rel === null) return prevStatSync.call(fsMod, p, opts);
+    try {
+      return prevStatSync.call(fsMod, p, opts);
+    } catch (e) {
+      if (!set.has(rel)) throw e;
+      const d = new Date();
+      return {
+        size: 0, mtime: d, ctime: d, atime: d, birthtime: d,
+        mtimeMs: d.getTime(), ctimeMs: d.getTime(), atimeMs: d.getTime(), birthtimeMs: d.getTime(),
+        mode: 0o100644,
+        isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false,
+        isBlockDevice: () => false, isCharacterDevice: () => false,
+        isFIFO: () => false, isSocket: () => false,
+      };
+    }
+  };
+
+  /** 启动时把 R2 上的缩略图清单拉进内存 */
+  async function primeIndex() {
+    try {
+      const listing = await listAll(cfg, cfg.thumbPrefix, '');
+      for (const f of listing.files) set.add(f.key.slice(cfg.thumbPrefix.length));
+      ctx.log.info(LOG + ' 缩略图远端索引: ' + set.size + ' 个（' + cfg.thumbPrefix + '）');
+    } catch (e) {
+      ctx.log.warn(LOG + ' 缩略图清单拉取失败: ' + String(e && e.message));
+    }
+  }
+
+  /** 本地已有缩略图回填 R2（老数据不丢） */
+  async function backfill() {
+    const stack = [tcRoot];
+    let done = 0;
+    const workers = [];
+    async function drain() {
+      while (stack.length) {
+        const dir = stack.pop();
+        let ents;
+        try {
+          ents = await fsp.readdir(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const e of ents) {
+          const abs = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            stack.push(abs);
+            continue;
+          }
+          const rel = toThumbRel(abs);
+          if (!rel || set.has(rel)) continue;
+          if (await upload(abs)) done++;
+        }
+      }
+    }
+    for (let i = 0; i < 4; i++) workers.push(drain());
+    await Promise.all(workers);
+    ctx.log.info(LOG + ' 本地缩略图回填 R2: ' + done + ' 个');
+  }
+
+  // 后台跑，别拖慢启动
+  (async () => {
+    await primeIndex();
+    try {
+      await backfill();
+    } catch (e) {
+      ctx.log.warn(LOG + ' 缩略图回填中断: ' + String(e && e.message));
+    }
+  })();
+
+  ctx.log.info(LOG + ' 缩略图镜像已启用: ' + tcRoot + ' <-> ' + cfg.thumbPrefix +
+    '（purge=' + cfg.thumbPurge + '）');
+  return true;
+}
+
+/* ------------------------------------------------------------------ *
  * 虚拟文件视图
  * 应用里还有几处直接问本地磁盘"这个目录/文件在不在"：
  *   GalleryMWs.listDirectory → fsp.stat(dir).isDirectory()
@@ -804,7 +998,16 @@ module.exports.init = async (extension) => {
     return;
   }
 
-  const ctx = { log, sizeCache: new Map(), pathIndex: new Map() };
+  const ctx = {
+    log,
+    sizeCache: new Map(),
+    pathIndex: new Map(),
+    thumbSet: new Set(),
+    thumbUploaded: 0,
+    thumbDownloaded: 0,
+    tcRoot: null,
+    uploadThumb: null,
+  };
   const impl = build(cfg, ctx);
 
   log.info(LOG + ' 远端存储驱动已启用: ' + cfg.bucket + '/' + cfg.prefix + ' -> ' + cfg.imageFolder +
@@ -824,6 +1027,9 @@ module.exports.init = async (extension) => {
 
   // 目录/文件存在性：让应用看到的 images 目录跟 R2 一致
   installVfs(cfg, ctx);
+
+  // 缩略图镜像：tc 目录当远端数据，本地只当缓存（必须在 installVfs 之后，链式包装）
+  installThumbMirror(cfg, ctx);
 
   // 原图下载：res.sendFile 的落地点换成 R2 对象
   installSendFileHook(cfg, ctx);
@@ -882,8 +1088,15 @@ module.exports.init = async (extension) => {
 
   extension.events.gallery.ImageRenderer.render.after(async (data) => {
     const arg = data && data.input && data.input[0];
-    const tmp = arg && arg.__r2tmp;
-    if (tmp) fsp.unlink(tmp).catch(() => {});
+    if (arg) {
+      if (arg.__r2tmp) fsp.unlink(arg.__r2tmp).catch(() => {});
+      // 缩略图/转码产物生成完 → 后台上传 R2，不阻塞响应
+      if (arg.outPath && ctx.uploadThumb) {
+        Promise.resolve()
+          .then(() => ctx.uploadThumb(arg.outPath))
+          .catch(() => {});
+      }
+    }
     return data ? data.output : undefined;
   });
 };
