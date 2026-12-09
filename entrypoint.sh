@@ -54,6 +54,12 @@ if [ "${PG_RESET_DB:-0}" = "1" ]; then
   rm -f "$DATA/db/sqlite.db" "$DATA/db/sqlite.db-wal" "$DATA/db/sqlite.db-shm" 2>/dev/null || true
 fi
 
+# ---- 本地图片目录必须“非空”：IndexingManager 用 readdirSync 长度判断磁盘是否掉载，
+#      为空会直接拒绝索引。放一个说明文件占位，实际媒体来自 R2。----
+if [ ! -f "$DATA/images/.keep" ]; then
+  echo "media is served from R2 by the r2driver extension; this local folder is intentionally empty" > "$DATA/images/.keep"
+fi
+
 # ---- 默认 config（首次启动写，永不覆盖已有）----
 if [ ! -f "$DATA/config/config.json" ]; then
   cp /opt/pigallery2-default-config.json "$DATA/config/config.json"
@@ -156,3 +162,4 @@ cd /app
 exec su-exec node:node node --expose-gc ./src/backend/index \
   --config-path="$DATA/config/config.json" \
   --Server-port="$PORT"
+
