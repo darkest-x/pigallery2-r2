@@ -5,6 +5,34 @@ set -u
 PORT="${PORT:-8080}"
 DATA=/app/data
 
+# ---- FUSE 探测（PG_PROBE=1 时只探测然后退出，用于判断能否 rclone mount）----
+if [ "${PG_PROBE:-0}" = "1" ]; then
+  echo "[probe] ==== FUSE capability probe ===="
+  echo "[probe] kernel: $(uname -a)"
+  echo "[probe] id: $(id)"
+  if [ -e /dev/fuse ]; then echo "[probe] /dev/fuse: EXISTS $(ls -l /dev/fuse)"; else echo "[probe] /dev/fuse: MISSING"; fi
+  echo "[probe] fusermount: $(command -v fusermount || command -v fusermount3 || echo none)"
+  echo "[probe] caps: $(grep -E 'CapEff|CapBnd' /proc/self/status | tr '\n' ' ')"
+  echo "[probe] seccomp: $(grep Seccomp /proc/self/status)"
+  mkdir -p /tmp/fusetest
+  cat > /tmp/rclone-probe.conf <<'EOF'
+[local]
+type = alias
+remote = /tmp
+EOF
+  echo "[probe] trying rclone mount ..."
+  timeout 20 rclone mount local: /tmp/fusetest --daemon --allow-non-empty --vfs-cache-mode off 2>&1 | head -20
+  sleep 2
+  if mountpoint -q /tmp/fusetest 2>/dev/null || mount | grep -q /tmp/fusetest; then
+    echo "[probe] MOUNT=OK"
+    rclone unmount /tmp/fusetest 2>/dev/null || umount /tmp/fusetest 2>/dev/null || true
+  else
+    echo "[probe] MOUNT=FAILED"
+  fi
+  echo "[probe] ==== end ===="
+  exit 0
+fi
+
 mkdir -p "$DATA/config" "$DATA/images" "$DATA/db" "$DATA/tmp" "$DATA/extensions"
 
 # 首次启动写 config（永不覆盖已有）
