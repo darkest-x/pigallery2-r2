@@ -570,6 +570,60 @@ async function materialize(cfg, mediaPath) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 索引任务接管
+ * 原版 IndexingJob.step() 先 fs.existsSync(本地目录) 再 statSync 判断变更，
+ * 远端驱动下本地没有对应目录，整棵子树都会被 "Directory does not exist" 跳过。
+ * 这里把 step() 换成 R2 版本：目录是否存在以对象存储为准，扫描仍走 scanDirectory 钩子。
+ * ------------------------------------------------------------------ */
+function patchIndexingJob(ctx) {
+  let IndexingJob = null;
+  let ObjectManagers = null;
+  let JobProgressStates = null;
+  try {
+    IndexingJob = require(APP + 'backend/model/jobs/jobs/IndexingJob.js').IndexingJob;
+    ObjectManagers = require(APP + 'backend/model/ObjectManagers.js').ObjectManagers;
+    JobProgressStates = require(APP + 'common/entities/job/JobProgressDTO.js').JobProgressStates;
+  } catch (e) {
+    return 'require-failed: ' + String(e && e.message);
+  }
+  if (!IndexingJob || !IndexingJob.prototype) return 'no-class';
+  const proto = IndexingJob.prototype;
+  if (proto.__r2step) return 'already';
+
+  proto.step = async function () {
+    const directory = this.directoriesToIndex.shift();
+    if (directory === undefined) {
+      const om = ObjectManagers.getInstance();
+      if (om.IndexingManager.IsSavingInProgress) await om.IndexingManager.SavingReady;
+      this.Progress.Left = 0;
+      return false;
+    }
+    this.Progress.Left = this.directoriesToIndex.length;
+
+    let scanned = null;
+    try {
+      // 不再做本地 fs 判断：目录存不存在由 scanDirectory（R2 列表）回答
+      this.Progress.log('Indexing: ' + directory);
+      this.Progress.Processed++;
+      scanned = await ObjectManagers.getInstance().IndexingManager.indexDirectory(directory);
+    } catch (e) {
+      this.Progress.log('Skipping. Indexing failed for: ' + directory);
+      this.Progress.Skipped++;
+      ctx.log.error(LOG + ' 索引失败 ' + directory + ': ' + String(e && e.message));
+    }
+    if (this.Progress.State !== JobProgressStates.running) return false;
+    if (scanned && scanned.directories) {
+      for (const item of scanned.directories) {
+        this.directoriesToIndex.push(path.join(item.path, item.name));
+      }
+    }
+    return true;
+  };
+  proto.__r2step = true;
+  return 'patched';
+}
+
+/* ------------------------------------------------------------------ *
  * 入口
  * ------------------------------------------------------------------ */
 
@@ -594,6 +648,11 @@ module.exports.init = async (extension) => {
     if (probe === true) log.info(LOG + ' 写入自检通过: ' + cfg.metaPrefix + '.probe.json');
     else log.error(LOG + ' 写入自检失败（sidecar 将无法保存）: ' + probe);
   }
+
+  // 索引任务：让"目录存在"以对象存储为准
+  const patchState = patchIndexingJob(ctx);
+  if (patchState === 'patched' || patchState === 'already') log.info(LOG + ' 索引任务接管: ' + patchState);
+  else log.error(LOG + ' 索引任务接管失败: ' + patchState);
 
   extension.events.gallery.DiskManager.scanDirectory.before(async (input, event) => {
     try {
