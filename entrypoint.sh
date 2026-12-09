@@ -12,11 +12,19 @@ if [ ! -f "$DATA/config/config.json" ]; then
   cp /opt/pigallery2-default-config.json "$DATA/config/config.json"
 fi
 
-# 端口跟随 Railway 注入的 PORT（config 默认 80，非 root 绑不上）
-node -e 'const fs=require("fs");const p=process.env.PG_CONFIG||"/app/data/config/config.json";const c=JSON.parse(fs.readFileSync(p,"utf8"));c.Server=c.Server||{};c.Server.port=Number(process.env.PORT||8080);c.Server.host=c.Server.host||"0.0.0.0";fs.writeFileSync(p,JSON.stringify(c,null,2));' || echo "[pg] config port patch failed"
+# 端口跟随 Railway 注入的 PORT（config 默认 80，非 root 绑不上）；顺手压资源占用
+node -e 'const fs=require("fs");const p=process.env.PG_CONFIG||"/app/data/config/config.json";const c=JSON.parse(fs.readFileSync(p,"utf8"));c.Server=c.Server||{};c.Server.port=Number(process.env.PORT||8080);c.Server.host=c.Server.host||"0.0.0.0";c.Server.trustProxy="loopback";c.Media=c.Media||{};c.Media.Video=c.Media.Video||{};c.Media.Video.enabled=false;c.Media.Photo=c.Media.Photo||{};c.Media.Photo.thumbnailSizes=[Number(process.env.PG_THUMB_SIZE||240)];c.Media.Photo.quality=Number(process.env.PG_THUMB_QUALITY||70);c.Indexing=c.Indexing||{};c.Indexing.reIndexingSensitivity=c.Indexing.reIndexingSensitivity||"low";fs.writeFileSync(p,JSON.stringify(c,null,2));' || echo "[pg] config patch failed"
 
-# R2 -> 本地卷（增量，可限制总量，适配 Railway 小卷）
-if [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+# 凭据：优先从 RCLONE_CONF_URL 拉现成的 rclone.conf（密钥不进 Railway 变量）
+if [ -n "${RCLONE_CONF_URL:-}" ] && [ ! -s "$DATA/rclone.conf" ]; then
+  wget -q -O "$DATA/rclone.conf" "$RCLONE_CONF_URL" \
+    && chmod 600 "$DATA/rclone.conf" \
+    && echo "[pg] fetched rclone.conf" \
+    || echo "[pg] rclone.conf fetch failed"
+fi
+
+# 或由 R2_* 变量现场拼
+if [ ! -s "$DATA/rclone.conf" ] && [ -n "${R2_ENDPOINT:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
   cat > "$DATA/rclone.conf" <<EOF
 [r2]
 type = s3
@@ -26,15 +34,17 @@ secret_access_key = ${R2_SECRET_ACCESS_KEY}
 endpoint = ${R2_ENDPOINT}
 EOF
   chmod 600 "$DATA/rclone.conf"
+fi
 
-  # 卷太小就先别拉库：只拉指定前缀/最近文件，总量上限走 PG_MAX_TRANSFER
+# 拉图（增量，可限制总量，适配 Railway 小卷）
+if [ -s "$DATA/rclone.conf" ]; then
   REMOTE="r2:${R2_BUCKET:-pigallery2}/${R2_PREFIX:-images}"
-  echo "[pg] syncing ${REMOTE} -> $DATA/images (max-transfer=${PG_MAX_TRANSFER:-350M}, max-age=${PG_MAX_AGE:-none})"
+  echo "[pg] syncing ${REMOTE} -> $DATA/images (max-transfer=${PG_MAX_TRANSFER:-280M}, max-age=${PG_MAX_AGE:-none})"
   set -- --config "$DATA/rclone.conf" --ignore-existing --transfers 8 --checkers 16 --exclude "*.csv" --exclude "*.pg2conf"
   [ -n "${PG_MAX_TRANSFER:-}" ] && set -- "$@" --max-transfer "$PG_MAX_TRANSFER" --cutoff-mode soft
   [ -n "${PG_MAX_AGE:-}" ] && set -- "$@" --max-age "$PG_MAX_AGE"
   rclone copy "$REMOTE" "$DATA/images" "$@" || echo "[pg] rclone copy exited non-zero (continuing)"
-  echo "[pg] sync done: $(du -sh "$DATA/images" 2>/dev/null | cut -f1)"
+  echo "[pg] sync done: $(du -sh "$DATA/images" 2>/dev/null | cut -f1), free: $(df -h "$DATA" 2>/dev/null | tail -1 | awk '{print $4}')"
 fi
 
 chown -R node:node "$DATA" 2>/dev/null || true

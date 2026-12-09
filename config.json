@@ -28,7 +28,7 @@
     "//[sessionTimeout]": "Users kept logged in for this long time.",
     "sessionTimeout": 604800000,
     "//[trustProxy]": "Should the backend trust proxies to extract remote Client IP. See express docs, for valid values: https://expressjs.com/en/guide/behind-proxies.html",
-    "trustProxy": "false",
+    "trustProxy": "loopback",
     "//[port]": "Port number. Port 80 is usually what you need.",
     "port": 8080,
     "//[host]": "Server will accept connections from this IPv6 or IPv4 address.",
@@ -225,7 +225,7 @@
   "Media": {
     "//[Video]": "Video support uses ffmpeg. ffmpeg and ffprobe binaries need to be available in the PATH or the @ffmpeg-installer/ffmpeg and @ffprobe-installer/ffprobe optional node packages need to be installed.",
     "Video": {
-      "enabled": true,
+      "enabled": false,
       "//[supportedFormatsWithTranscoding]": "Video formats that are supported after transcoding (with the built-in ffmpeg support).",
       "supportedFormatsWithTranscoding": [
         "avi",
@@ -279,7 +279,7 @@
       "personThumbnailSize": 200,
       "//[thumbnailSizes]": "Size of the thumbnails and photo previews. The best matching size will be used (smaller for photo and video thumbnail, bigger for photo preview). More sizes give better quality, but use more storage and CPU to render. If size is 240, that shorter side of the thumbnail will be 240 pixels.",
       "thumbnailSizes": [
-        320
+        240
       ],
       "//[concurrentThumbnailGenerationsLimit]": "By default the app uses the number of cpus -1 concurrent threads to generate thumbnails. Set this number higher than 0 to limit the number of concurrent threads.",
       "concurrentThumbnailGenerationsLimit": 0,
@@ -301,7 +301,7 @@
       "//[useLanczos3]": "if true, 'lanczos3' will used to scale photos, otherwise faster but lower quality 'nearest'.",
       "useLanczos3": true,
       "//[quality]": "Between 0-100.",
-      "quality": 80,
+      "quality": 70,
       "//[smartSubsample]": "Use high quality chroma subsampling in webp. See: https://sharp.pixelplumbing.com/api-output#webp.",
       "smartSubsample": true,
       "//[sharpOptions]": "Add any sharp options here. They will be added to sharp constructor as raw params. See: https://sharp.pixelplumbing.com/api-constructor/.",
