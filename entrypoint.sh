@@ -159,6 +159,26 @@ if [ -s "$DATA/rclone.conf" ]; then
 fi
 
 cd /app
+# 记录容器内存上限，OOM 排查时一眼看到天花板
+MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown)
+MEM_CUR=$(cat /sys/fs/cgroup/memory.current 2>/dev/null || echo unknown)
+echo "[pg] cgroup memory.max=$MEM_MAX current=$MEM_CUR"
+
+# 堆上限按容器内存给：容器 1G 以上给 640M，否则留一半给原生内存
+HEAP_MB="${PG_HEAP_MB:-0}"
+if [ "$HEAP_MB" = "0" ]; then
+  case "$MEM_MAX" in
+    ''|*[!0-9]*) HEAP_MB=448 ;;
+    *)
+      HEAP_MB=$((MEM_MAX / 1024 / 1024 / 2))
+      [ "$HEAP_MB" -gt 640 ] && HEAP_MB=640
+      [ "$HEAP_MB" -lt 320 ] && HEAP_MB=320
+      ;;
+  esac
+fi
+export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=$HEAP_MB"
+echo "[pg] node heap limit: ${HEAP_MB}M"
+
 exec su-exec node:node node --expose-gc ./src/backend/index \
   --config-path="$DATA/config/config.json" \
   --Server-port="$PORT"

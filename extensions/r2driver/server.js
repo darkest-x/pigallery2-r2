@@ -22,9 +22,29 @@ const crypto = require('node:crypto');
 
 const LOG = '[r2driver]';
 const TMP_DIR = process.env.PG_TMP_DIR || '/tmp/r2cache';
-const RANGE_BYTES = 256 * 1024;
+const RANGE_BYTES = Number(process.env.PG_META_RANGE || 128 * 1024);
 const META_PREFIX = 'pg2meta/';
-const CONCURRENCY = Number(process.env.PG_META_CONCURRENCY || 16);
+const CONCURRENCY = Number(process.env.PG_META_CONCURRENCY || 4);
+const HEAP_LIMIT = Number(process.env.PG_META_HEAP_MB || 300) * 1024 * 1024;
+
+/** 堆压力保护：超过阈值先主动 GC，仍然高就跳过 EXIF，只保留 image-size 的宽高 */
+function heapBusy() {
+  try {
+    const u = process.memoryUsage().heapUsed;
+    if (u <= HEAP_LIMIT) return false;
+    if (typeof global.gc === 'function') {
+      try {
+        global.gc();
+      } catch (e) {
+        /* ignore */
+      }
+      return process.memoryUsage().heapUsed > HEAP_LIMIT * 0.85;
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 const PHOTO_EXT = new Set([
   '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.webp', '.gif', '.bmp',
@@ -274,6 +294,7 @@ function toRel(cfg, fullPath) {
 async function pool(items, limit, fn) {
   const out = new Array(items.length);
   let i = 0;
+  let done = 0;
   const runners = [];
   for (let s = 0; s < Math.min(limit, items.length); s++) {
     runners.push((async () => {
@@ -285,6 +306,8 @@ async function pool(items, limit, fn) {
         } catch (e) {
           out[idx] = null;
         }
+        // 定期让出事件循环，给 GC 机会回收 exifr 的中间对象（大目录会堆到 OOM）
+        if (++done % 24 === 0) await new Promise((r) => setImmediate(r));
       }
     })());
   }
@@ -361,25 +384,31 @@ function build(cfg, ctx) {
 
     try {
       const exifr = require('exifr');
-      const exif = await exifr.parse(buf, {
-        tiff: true, xmp: true, icc: false, jfif: false, ihdr: true, iptc: true,
-        exif: true, gps: true, makerNote: true, reviveValues: false,
-        translateValues: false, mergeOutput: false,
-      });
-      if (exif) {
-        const md = {
-          size: { width: record.w || 0, height: record.h || 0 },
-          creationDate: record.mtime || 0,
-          fileSize: record.size || 0,
-        };
-        getMetadataLoader().mapMetadata(md, exif, true);
-        if (md.size.width) record.w = md.size.width;
-        if (md.size.height) record.h = md.size.height;
-        if (md.creationDate) record.date = md.creationDate;
+      // 堆吃紧时跳过 EXIF（宽高已由 image-size 拿到，日期退回对象 mtime），
+      // 避免大目录（300+ 张）连续解析把 V8 堆打爆
+      if (!heapBusy()) {
+        // 只解析必要字段：makerNote/xmp/iptc/gps 会在大目录上把堆打爆（350 张图触发 OOM）
+        const exif = await exifr.parse(buf, {
+          tiff: true, ifd0: true, exif: true, ihdr: true,
+          gps: false, xmp: false, icc: false, iptc: false, jfif: false, makerNote: false,
+          reviveValues: false, translateValues: false, mergeOutput: false,
+        });
+        if (exif) {
+          const md = {
+            size: { width: record.w || 0, height: record.h || 0 },
+            creationDate: record.mtime || 0,
+            fileSize: record.size || 0,
+          };
+          getMetadataLoader().mapMetadata(md, exif, true);
+          if (md.size.width) record.w = md.size.width;
+          if (md.size.height) record.h = md.size.height;
+          if (md.creationDate) record.date = md.creationDate;
+        }
       }
     } catch (e) {
       ctx.log.silly(LOG + ' exif skip ' + relPath + ': ' + String(e && e.message));
     }
+    buf = null;
     return record;
   }
 
@@ -670,7 +699,7 @@ function installThumbMirror(cfg, ctx) {
 
   let tcRoot = null;
   try {
-    tcRoot = path.resolve(require(APP + 'ProjectPath.js').ProjectPath.TranscodedFolder);
+    tcRoot = path.resolve(require(APP + 'backend/ProjectPath.js').ProjectPath.TranscodedFolder);
   } catch (e) {
     ctx.log.warn(LOG + ' 取 TranscodedFolder 失败，缩略图镜像跳过: ' + String(e && e.message));
     return false;
