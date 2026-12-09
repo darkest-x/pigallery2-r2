@@ -120,10 +120,11 @@ DB_KEY="${R2_DB_PREFIX:-pg2db}/sqlite.db"
 
 # ---- 索引恢复：卷里没有 db 时从 R2 拉回来，省掉重建 ----
 if [ -s "$DATA/rclone.conf" ] && [ ! -f "$DATA/db/sqlite.db" ]; then
-  if rclone copyto --config "$DATA/rclone.conf" "$REMOTE_BASE/$DB_KEY" "$DATA/db/sqlite.db" 2>/dev/null; then
+  if rclone copyto --config "$DATA/rclone.conf" "$REMOTE_BASE/$DB_KEY" "$DATA/db/sqlite.db" 2>/dev/null && [ -s "$DATA/db/sqlite.db" ]; then
     echo "[pg] sqlite restored from $REMOTE_BASE/$DB_KEY ($(du -h "$DATA/db/sqlite.db" | cut -f1))"
   else
-    echo "[pg] no sqlite backup on remote, will index from R2 sidecars"
+    rm -f "$DATA/db/sqlite.db"
+    echo "[pg] no usable sqlite backup on remote, will index from R2 sidecars"
   fi
 fi
 
