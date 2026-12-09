@@ -48,6 +48,12 @@ if [ -n "${R2_ENDPOINT:-}" ] && [ "${PG_LEGACY_COPY:-0}" != "1" ] && [ ! -f "$DA
   touch "$DATA/.driver-purged"
 fi
 
+# ---- 需要重建索引时置 PG_RESET_DB=1（删本地 sqlite，重启后从 R2 的 pg2meta sidecar 重扫）----
+if [ "${PG_RESET_DB:-0}" = "1" ]; then
+  echo "[pg] PG_RESET_DB=1: wiping local sqlite index"
+  rm -f "$DATA/db/sqlite.db" "$DATA/db/sqlite.db-wal" "$DATA/db/sqlite.db-shm" 2>/dev/null || true
+fi
+
 # ---- 默认 config（首次启动写，永不覆盖已有）----
 if [ ! -f "$DATA/config/config.json" ]; then
   cp /opt/pigallery2-default-config.json "$DATA/config/config.json"
