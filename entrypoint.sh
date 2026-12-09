@@ -54,6 +54,12 @@ if [ "${PG_RESET_DB:-0}" = "1" ]; then
   rm -f "$DATA/db/sqlite.db" "$DATA/db/sqlite.db-wal" "$DATA/db/sqlite.db-shm" 2>/dev/null || true
 fi
 
+# ---- 清空本地缩略图缓存（缩略图本身在 R2 的 pg2thumb/，这里删了会按需拉回）----
+if [ "${PG_RESET_THUMBS:-0}" = "1" ]; then
+  echo "[pg] PG_RESET_THUMBS=1: wiping local thumbnail cache (served from R2 on demand)"
+  rm -rf "$DATA/tmp/tc" 2>/dev/null || true
+fi
+
 # ---- 本地图片目录必须“非空”：IndexingManager 用 readdirSync 长度判断磁盘是否掉载，
 #      为空会直接拒绝索引。放一个说明文件占位，实际媒体来自 R2。----
 if [ ! -f "$DATA/images/.keep" ]; then
